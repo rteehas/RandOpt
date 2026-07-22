@@ -13,8 +13,27 @@
 # limitations under the License.
 
 import re
+from decimal import Decimal, InvalidOperation
 
 _SOLUTION_CLIP_CHARS = 300
+_NUMERIC_PATTERN = r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+SCORER_VERSION = "gsm8k_numeric_v2"
+
+
+def normalize_answer(answer):
+    """Return a canonical decimal string for a GSM8K numeric answer."""
+    if answer is None:
+        return None
+    cleaned = str(answer).strip().replace(",", "").replace("$", "")
+    try:
+        value = Decimal(cleaned)
+    except InvalidOperation:
+        return cleaned
+    if not value.is_finite():
+        return None
+    if value == 0:
+        return "0"
+    return format(value.normalize(), "f")
 
 
 def extract_solution(solution_str, method="strict"):
@@ -28,24 +47,18 @@ def extract_solution(solution_str, method="strict"):
 
     if method == "strict":
         # this also tests the formatting of the model
-        solutions = re.findall("#### (\\-?[0-9\\.\\,]+)", solution_str)
+        solutions = re.findall(
+            rf"####\s*\$?\s*({_NUMERIC_PATTERN})",
+            solution_str,
+        )
         if len(solutions) == 0:
             final_answer = None
         else:
             # take the last solution
-            final_answer = solutions[-1].replace(",", "").replace("$", "")
+            final_answer = normalize_answer(solutions[-1])
     elif method == "flexible":
-        answer = re.findall("(\\-?[0-9\\.\\,]+)", solution_str)
-        final_answer = None
-        if len(answer) == 0:
-            # no reward is there is no answer
-            pass
-        else:
-            invalid_str = ["", "."]
-            # find the last number that is not '.'
-            for final_answer in reversed(answer):
-                if final_answer not in invalid_str:
-                    break
+        answers = re.findall(_NUMERIC_PATTERN, solution_str)
+        final_answer = normalize_answer(answers[-1]) if answers else None
     return final_answer
 
 
@@ -62,11 +75,10 @@ def compute_score(solution_str, ground_truth, method="strict", format_score=0.0,
         format_score: the score for the format
         score: the score for the correct answer
     """
-    answer = extract_solution(solution_str=solution_str, method=method)
-    if answer is None:
+    answer = normalize_answer(extract_solution(solution_str=solution_str, method=method))
+    truth = normalize_answer(ground_truth)
+    if answer is None or truth is None:
         return 0
-    else:
-        if answer == ground_truth:
-            return score
-        else:
-            return format_score
+    if answer == truth:
+        return score
+    return format_score

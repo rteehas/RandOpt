@@ -1,6 +1,8 @@
 """vLLM engine setup and management."""
+import json
 import os
 import time
+
 import ray
 from ray.util.placement_group import placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
@@ -9,14 +11,70 @@ from vllm import LLM
 
 class RandOptNcclLLM(LLM):
     """Custom LLM class with NCCL backend configuration."""
-    
+
     def __init__(self, *args, **kwargs):
-        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        # Slurm constrains each job to an allocated physical device through this
+        # mask. Clearing it makes nested Ray workers interpret logical GPU 0 as
+        # physical GPU 0, which can select another job's exclusive-process GPU.
+        # Preserve the inherited binding all the way into vLLM's Ray executor.
+        print(
+            "RandOptNcclLLM CUDA binding: "
+            f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r}",
+            flush=True,
+        )
         os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
         super().__init__(*args, **kwargs)
 
 
-def launch_engines(num_engines: int, model_name: str, precision: str = "bfloat16", batch_size: int = 25, tensor_parallel_size: int = 1, enable_prefix_caching: bool = False, gpu_memory_utilization: float = 0.75, multimodal: bool = False):
+class _GpuBindingProbe:
+    """One-shot Ray actor that validates the exact vLLM placement bundle."""
+
+    def inspect(self):
+        import torch
+
+        runtime_ids = ray.get_runtime_context().get_accelerator_ids().get("GPU", [])
+        if not torch.cuda.is_available():
+            raise RuntimeError("Ray GPU-binding probe cannot initialize CUDA")
+        free_bytes, total_bytes = torch.cuda.mem_get_info(0)
+        return {
+            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+            "ray_gpu_ids": [str(value) for value in runtime_ids],
+            "torch_device_count": torch.cuda.device_count(),
+            "torch_device_name": torch.cuda.get_device_name(0),
+            "free_bytes": int(free_bytes),
+            "total_bytes": int(total_bytes),
+        }
+
+
+def _probe_gpu_binding(strategy, timeout: float = 300.0) -> dict:
+    """Validate CUDA in a disposable actor and release its context."""
+    probe_cls = ray.remote(
+        num_cpus=0,
+        num_gpus=1,
+        scheduling_strategy=strategy,
+    )(_GpuBindingProbe)
+    probe = probe_cls.remote()
+    try:
+        result = ray.get(probe.inspect.remote(), timeout=timeout)
+    finally:
+        # Killing the actor also destroys its CUDA context before vLLM starts.
+        ray.kill(probe, no_restart=True)
+    print(f"GPU binding preflight: {json.dumps(result, sort_keys=True)}", flush=True)
+    return result
+
+
+def launch_engines(
+    num_engines: int,
+    model_name: str,
+    precision: str = "bfloat16",
+    batch_size: int = 25,
+    tensor_parallel_size: int = 1,
+    enable_prefix_caching: bool = False,
+    gpu_memory_utilization: float = 0.75,
+    multimodal: bool = False,
+    worker_extension_cls: str = "utils.worker_extn.WorkerExtension",
+    gpu_binding_preflight: bool = False,
+):
     """Launch vLLM engines on Ray with batched initialization.
     
     Args:
@@ -26,6 +84,8 @@ def launch_engines(num_engines: int, model_name: str, precision: str = "bfloat16
         batch_size: Number of engines to initialize per batch (reduces NFS contention)
         tensor_parallel_size: Number of GPUs per engine for tensor parallelism (for large models)
         multimodal: Whether to enable multimodal support (for VL models with images)
+        worker_extension_cls: Import path for the vLLM worker extension class
+        gpu_binding_preflight: Validate each placement bundle before model loading
     
     Returns:
         Tuple of (engines list, placement groups list)
@@ -84,6 +144,10 @@ def launch_engines(num_engines: int, model_name: str, precision: str = "bfloat16
         for pg in pgs
     ]
 
+    if gpu_binding_preflight:
+        for strategy in strategies:
+            _probe_gpu_binding(strategy)
+
     engines = []
     num_batches = (num_engines + batch_size - 1) // batch_size
     total_start = time.time()
@@ -101,7 +165,7 @@ def launch_engines(num_engines: int, model_name: str, precision: str = "bfloat16
             model=model_name,
             tensor_parallel_size=tensor_parallel_size,
             distributed_executor_backend="ray",
-            worker_extension_cls="utils.worker_extn.WorkerExtension",
+            worker_extension_cls=worker_extension_cls,
             dtype=precision,
             enable_prefix_caching=enable_prefix_caching,
             enforce_eager=True,
@@ -142,4 +206,3 @@ def cleanup_engines(engines: list, pgs: list):
         except:
             pass
     ray.shutdown()
-
